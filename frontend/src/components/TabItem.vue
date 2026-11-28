@@ -13,6 +13,10 @@ export default defineComponent({
             type: Boolean,
             default: true,
         },
+        showFolder: {
+            type: Boolean,
+            default: false,
+        },
     },
 
     emits: ["delete", "favToggled"],
@@ -74,6 +78,9 @@ export default defineComponent({
         <router-link class="info" :to="`/tab/${tab.id}`">
             <div class="title">{{ tab.title }}</div>
             <div class="artist" v-if="showArtist">{{ tab.artist }}</div>
+            <div v-if="showFolder" class="artist text-break">
+                {{ tab.folderPath?.join(" / ") || "Library" }}
+            </div>
         </router-link>
 
         <div class="btn-group action-buttons" role="group" aria-label="Tab actions">
@@ -121,12 +128,14 @@ export default defineComponent({
 
     .info {
         flex-grow: 1;
+        min-width: 0;
         display: flex;
         flex-direction: column;
         justify-content: center;
 
         .title {
             font-size: 16px;
+            overflow-wrap: anywhere;
         }
 
         .artist {

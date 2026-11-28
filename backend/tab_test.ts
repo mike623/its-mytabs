@@ -272,6 +272,29 @@ Deno.test("updateTabFav", async () => {
     assertEquals(tab.fav, false);
 });
 
+Deno.test("folder metadata survives edits made from the same old tab snapshot", async () => {
+    const tabData = new Uint8Array([40, 41, 42]);
+    const id = await createTab(tabData, "gp", "Folder Test", "Artist", "folder.gp", ["曲", "Old"]);
+    const snapshot = await getTab(id);
+    assertEquals(snapshot.folderPath, ["曲", "Old"]);
+
+    await Promise.all([
+        updateConfigJSON(id, async (config) => {
+            config.tab.folderPath = ["曲", "New Folder"];
+        }),
+        updateTab(snapshot, { title: "New Title", artist: "Artist", public: true }),
+        updateTabFav(snapshot, { fav: true }),
+        replaceTab(snapshot, tabData, "gpx", "folder.gpx"),
+    ]);
+
+    const tab = await getTab(id);
+    assertEquals(tab.folderPath, ["曲", "New Folder"]);
+    assertEquals(tab.title, "New Title");
+    assertEquals(tab.public, true);
+    assertEquals(tab.fav, true);
+    assertEquals(tab.filename, "tab.gpx");
+});
+
 Deno.test("recordTabAccess", async () => {
     const tabData = new Uint8Array([28, 29, 31]);
     const id = await createTab(tabData, "gp", "Access Test", "Access Artist", "access.gp");

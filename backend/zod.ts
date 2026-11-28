@@ -12,6 +12,13 @@ const artist = z.string().min(0);
 const isPublic = z.boolean();
 const isFav = z.boolean();
 
+const folderName = z.string().min(1).max(255).refine(
+    (segment) => segment !== "." && segment !== ".." && !/[\p{Cc}/\\]/u.test(segment),
+    "Use folder names without separators or control characters",
+);
+export const FolderPathSchema = z.array(folderName).max(32);
+export const UpdateTabFolderSchema = z.object({ folderPath: FolderPathSchema });
+
 export const TabInfoSchema = z.object({
     id: z.string().default("-1"),
     title: title.default("Unknown"),
@@ -24,6 +31,8 @@ export const TabInfoSchema = z.object({
     // When the tab was last opened (ISO date). Not required so existing
     // config.json files parse fine.
     lastAccessAt: z.iso.datetime().optional(),
+    // Relative display labels; never used to resolve a path on the server.
+    folderPath: FolderPathSchema.optional(),
 });
 export type TabInfo = z.infer<typeof TabInfoSchema>;
 

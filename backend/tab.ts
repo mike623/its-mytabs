@@ -138,7 +138,7 @@ export async function getAllTabs(): Promise<TabInfo[]> {
     return tabs;
 }
 
-export async function createTab(tabFileData: Uint8Array, ext: string, title: string, artist: string, originalFilename: string) {
+export async function createTab(tabFileData: Uint8Array, ext: string, title: string, artist: string, originalFilename: string, folderPath?: string[]) {
     const id = await getNextTabID();
     const dir = path.join(tabDir, id.toString());
 
@@ -158,6 +158,7 @@ export async function createTab(tabFileData: Uint8Array, ext: string, title: str
         createdAt: new Date().toISOString(),
         public: false,
         fav: false,
+        folderPath,
     });
 
     const info: ConfigJSON = {
@@ -169,12 +170,6 @@ export async function createTab(tabFileData: Uint8Array, ext: string, title: str
     await writeConfigJSON(id.toString(), info);
 
     return id.toString();
-}
-
-export async function writeTabInfo(tab: TabInfo) {
-    await updateConfigJSON(tab.id, async (config) => {
-        config.tab = tab;
-    });
 }
 
 export async function getTab(id: string): Promise<TabInfo> {
@@ -261,20 +256,23 @@ export async function fixMissingTab(config: ConfigJSON): Promise<ConfigJSON> {
 
 // Replace Tab
 export async function replaceTab(tab: TabInfo, tabFileData: Uint8Array, ext: string, originalFilename: string) {
-    // Rename old file to filename.ext.timestamp
-    const oldFilePath = getTabFilePath(tab);
-    const renamedOldFilePath = oldFilePath + "." + Date.now().toString();
-    await Deno.rename(oldFilePath, renamedOldFilePath);
+    await updateConfigJSON(tab.id, async (config) => {
+        const oldFilePath = getTabFilePath(config.tab);
+        const renamedOldFilePath = oldFilePath + "." + Date.now().toString();
+        await Deno.rename(oldFilePath, renamedOldFilePath);
 
-    // Write new file
-    const filename = "tab." + ext;
-    const newFilePath = path.join(tabDir, tab.id.toString(), filename);
-    await Deno.writeFile(newFilePath, tabFileData);
+        const filename = "tab." + ext;
+        const newFilePath = path.join(tabDir, tab.id, filename);
+        try {
+            await Deno.writeFile(newFilePath, tabFileData);
+        } catch (error) {
+            await Deno.rename(renamedOldFilePath, oldFilePath);
+            throw error;
+        }
 
-    // Update tab info
-    tab.filename = filename;
-    tab.originalFilename = originalFilename;
-    await writeTabInfo(tab);
+        config.tab.filename = filename;
+        config.tab.originalFilename = originalFilename;
+    });
 }
 
 /**
@@ -321,15 +319,17 @@ async function getNextID(): Promise<number> {
 }
 
 export async function updateTab(tab: TabInfo, data: UpdateTabInfo) {
-    tab.title = data.title;
-    tab.artist = data.artist;
-    tab.public = data.public;
-    await writeTabInfo(tab);
+    await updateConfigJSON(tab.id, async (config) => {
+        config.tab.title = data.title;
+        config.tab.artist = data.artist;
+        config.tab.public = data.public;
+    });
 }
 
 export async function updateTabFav(tab: TabInfo, data: UpdateTabFav) {
-    tab.fav = data.fav;
-    await writeTabInfo(tab);
+    await updateConfigJSON(tab.id, async (config) => {
+        config.tab.fav = data.fav;
+    });
 }
 
 /** Record the last time a tab was opened so the home page can show recents. */
@@ -413,7 +413,7 @@ export async function removeAudio(tab: TabInfo, filename: string) {
 
 export async function updateConfigJSON(id: string, callback: (config: ConfigJSON) => Promise<void>) {
     const queue = updateQueues.get(id) || Promise.resolve();
-    const newQueue = queue.then(async () => {
+    const newQueue = queue.catch(() => undefined).then(async () => {
         const config = await getConfigJSON(id, true);
         if (!config) {
             throw new Error("Tab not found");
@@ -423,7 +423,13 @@ export async function updateConfigJSON(id: string, callback: (config: ConfigJSON
         return config;
     });
     updateQueues.set(id, newQueue);
-    return newQueue;
+    try {
+        return await newQueue;
+    } finally {
+        if (updateQueues.get(id) === newQueue) {
+            updateQueues.delete(id);
+        }
+    }
 }
 
 export async function updateAudio(tab: TabInfo, filename: string, data: SyncRequest) {

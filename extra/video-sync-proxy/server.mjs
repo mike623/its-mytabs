@@ -10,14 +10,16 @@ const UPSTREAM_HOST = process.env.UPSTREAM_HOST || '127.0.0.1';
 const UPSTREAM_PORT = Number(process.env.UPSTREAM_PORT || 47777);
 const LISTEN_HOST = process.env.LISTEN_HOST || '127.0.0.1';
 const LISTEN_PORT = Number(process.env.PORT || 47778);
-const STORAGE_DIR = process.env.MYTABS_STORAGE_DIR || path.resolve(__dirname, 'tabs');
+const STORAGE_DIR = path.resolve(process.env.MYTABS_STORAGE_DIR || path.join(__dirname, 'tabs'));
 const MAP_PATH = process.env.MYTABS_VIDEO_MAP || path.resolve(__dirname, 'video-tabs.json');
 const SYNC_MANIFEST_PATH = process.env.MYTABS_SYNC_MANIFEST || path.resolve(__dirname, 'mytabs-synced.json');
+const UPSTREAM_URL = `http://${UPSTREAM_HOST}:${UPSTREAM_PORT}`;
 const OVERLAY_PATH = path.join(__dirname, 'overlay.js');
 const SUPPORTED_EXTS = new Set(['.gp', '.gpx', '.gp3', '.gp4', '.gp5', '.musicxml', '.capx']);
 
 let latestCookie = '';
 let syncing = false;
+let syncWriteFailure = '';
 let debounceTimer = null;
 
 function readJson(p, fallback) {
@@ -47,55 +49,177 @@ function listTabFiles(dir, out = []) {
   return out;
 }
 
-async function syncStorage(cookieOverride) {
-  const cookie = cookieOverride || latestCookie;
+function readManifest() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(SYNC_MANIFEST_PATH, 'utf8'));
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+      throw new Error('Invalid sync manifest');
+    }
+    return manifest;
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    throw err;
+  }
+}
+
+function writeManifest(manifest) {
+  fs.mkdirSync(path.dirname(SYNC_MANIFEST_PATH), { recursive: true });
+  const temp = `${SYNC_MANIFEST_PATH}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(manifest, null, 2), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temp, SYNC_MANIFEST_PATH);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function getHash(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function getFolderPath(filePath) {
+  const parent = path.relative(STORAGE_DIR, path.dirname(filePath));
+  const folderPath = parent ? parent.split(path.sep) : [];
+  if (folderPath.length > 32 || folderPath.some(
+    segment => segment.length > 255 || segment === '.' || segment === '..' || /[/\\\p{Cc}]/u.test(segment)
+  )) {
+    throw new Error('Unsupported folder name or nesting depth');
+  }
+  return folderPath;
+}
+
+function sameFolder(a, b) {
+  return Array.isArray(a) && a.length === b.length && a.every((name, i) => name === b[i]);
+}
+
+function syncRequest(endpoint, cookie, options = {}) {
+  return fetch(UPSTREAM_URL + endpoint, {
+    ...options,
+    redirect: 'error',
+    headers: { ...options.headers, cookie }
+  });
+}
+
+async function syncJson(endpoint, cookie, options) {
+  const response = await syncRequest(endpoint, cookie, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) {
+    throw new Error(data.msg || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+async function syncStorage(cookie, dryRun = false, requireSession = false) {
   if (!cookie || syncing || !fs.existsSync(STORAGE_DIR)) {
     return { skipped: true, reason: !cookie ? 'no-session' : syncing ? 'busy' : 'missing-storage-dir' };
   }
+  if (!dryRun && syncWriteFailure) throw new Error(syncWriteFailure);
   syncing = true;
   const imported = [];
+  const updated = [];
+  const changes = [];
   const errors = [];
   try {
-    const manifest = readJson(SYNC_MANIFEST_PATH, {});
-    const files = listTabFiles(STORAGE_DIR);
-    for (const filePath of files) {
-      let buf;
+    // Authenticate explicit requests before exposing names or filesystem errors.
+    const library = requireSession ? await syncJson('/api/tabs', cookie) : undefined;
+    const manifest = readManifest();
+    const groups = new Map();
+    for (const filePath of listTabFiles(STORAGE_DIR).sort()) {
+      let bytes;
       try {
-        buf = fs.readFileSync(filePath);
-      } catch {
+        bytes = fs.readFileSync(filePath);
+      } catch (err) {
+        errors.push({ file: path.basename(filePath), msg: err.message });
         continue;
       }
-      if (!buf.length) continue;
-      const hash = crypto.createHash('sha256').update(buf).digest('hex');
-      if (manifest[hash]) continue;
+      if (!bytes.length) continue;
+      const hash = getHash(bytes);
+      let paths = groups.get(hash);
+      if (!paths) groups.set(hash, paths = []);
+      paths.push(filePath);
+    }
 
-      const fileName = path.basename(filePath);
-      const title = fileName.replace(/\.[^.]+$/, '');
-      const form = new FormData();
-      form.append('file', new Blob([buf]), fileName);
-      form.append('title', title);
-      form.append('artist', '');
-
+    const pending = [];
+    for (const [hash, paths] of groups) {
+      const known = manifest[hash];
+      const filePath = paths.includes(known?.path) ? known.path : paths[0];
       try {
-        const res = await fetch(`http://${UPSTREAM_HOST}:${UPSTREAM_PORT}/api/new-tab`, {
-          method: 'POST',
-          headers: { cookie },
-          body: form
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data.ok) {
-          manifest[hash] = { id: data.id, path: filePath, syncedAt: new Date().toISOString() };
-          fs.writeFileSync(SYNC_MANIFEST_PATH, JSON.stringify(manifest, null, 2));
-          imported.push({ id: data.id, file: fileName });
+        const folderPath = getFolderPath(filePath);
+        if (dryRun || !known || known.path !== filePath || !sameFolder(known.folderPath, folderPath)) {
+          pending.push({ hash, known, filePath, folderPath });
+        }
+      } catch (err) {
+        errors.push({ file: path.basename(filePath), msg: err.message });
+      }
+    }
+    if (!dryRun && !pending.length) return { ok: true, imported, updated, errors };
+    const { tabs } = library ?? await syncJson('/api/tabs', cookie);
+    if (!Array.isArray(tabs)) throw new Error('Invalid upstream tab list');
+    const byId = new Map(tabs.map(tab => [String(tab.id), tab]));
+
+    for (const { hash, known, filePath, folderPath } of pending) {
+      const fileName = path.basename(filePath);
+      let id;
+      try {
+        if (known) {
+          id = String(known.id);
+          const tab = byId.get(id);
+          if (!tab || !/^\d+$/.test(id)) throw new Error('Saved tab ID is missing from the server');
+          // Old manifests lack folderPath. Check the corresponding server file on backfill
+          // and moves before updating the existing ID.
+          const moved = known.path !== filePath || !sameFolder(known.folderPath, folderPath);
+          const changed = !sameFolder(tab.folderPath ?? [], folderPath);
+          if (!moved && !changed) continue;
+          const source = await syncRequest(`/api/tab/${id}/file`, cookie);
+          if (!source.ok) throw new Error(`Could not verify saved tab ID (HTTP ${source.status})`);
+          if (getHash(Buffer.from(await source.arrayBuffer())) !== hash) {
+            throw new Error('Saved tab ID points to a different score');
+          }
+          if (dryRun) {
+            if (changed) changes.push({ action: 'move', id, file: fileName, folderPath });
+            continue;
+          }
+          if (changed) {
+            await syncJson(`/api/tab/${id}/folder`, cookie, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ folderPath })
+            });
+            updated.push({ id, file: fileName, folderPath });
+          }
         } else {
-          errors.push({ file: fileName, msg: data.msg || `HTTP ${res.status}` });
-          if (String(data.msg || '').toLowerCase().includes('not logged in')) break;
+          if (dryRun) {
+            changes.push({ action: 'import', file: fileName, folderPath });
+            continue;
+          }
+          const bytes = fs.readFileSync(filePath);
+          if (getHash(bytes) !== hash) throw new Error('Score changed during sync');
+          const form = new FormData();
+          form.append('file', new Blob([bytes]), fileName);
+          form.append('title', fileName.replace(/\.[^.]+$/, ''));
+          form.append('artist', '');
+          form.append('folderPath', JSON.stringify(folderPath));
+          const data = await syncJson('/api/new-tab', cookie, { method: 'POST', body: form });
+          id = data.id;
+          if (!/^\d+$/.test(String(id))) throw new Error('Invalid uploaded tab ID');
+          imported.push({ id, file: fileName, folderPath });
         }
       } catch (err) {
         errors.push({ file: fileName, msg: err.message });
+        if (/not logged in/i.test(err.message)) break;
+        continue;
+      }
+
+      manifest[hash] = { ...known, id, path: filePath, folderPath, syncedAt: new Date().toISOString() };
+      try {
+        writeManifest(manifest);
+      } catch (err) {
+        // An upload may have succeeded. Don't retry it without reconciling the missing record.
+        syncWriteFailure = `Folder sync paused: could not record tab ${id} in the manifest (${err.message}).`;
+        throw new Error(syncWriteFailure);
       }
     }
-    return { ok: true, imported, errors };
+    return dryRun ? { ok: true, changes, errors } : { ok: true, imported, updated, errors };
   } finally {
     syncing = false;
   }
@@ -103,12 +227,11 @@ async function syncStorage(cookieOverride) {
 
 if (fs.existsSync(STORAGE_DIR)) {
   try {
-    fs.watch(STORAGE_DIR, { recursive: true }, (_ev, filename) => {
-      if (!filename) return;
-      if (!SUPPORTED_EXTS.has(path.extname(String(filename)).toLowerCase())) return;
+    fs.watch(STORAGE_DIR, { recursive: true }, (event, filename) => {
+      if (event === 'change' && filename && !SUPPORTED_EXTS.has(path.extname(filename).toLowerCase())) return;
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        syncStorage().catch(() => {});
+        syncStorage(latestCookie).catch(err => console.error('Folder sync:', err.message));
       }, 1000);
     });
   } catch (err) {
@@ -149,8 +272,8 @@ function serveVideo(req, res, tabId) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.headers.cookie) latestCookie = req.headers.cookie;
-  const urlPath = (req.url || '/').split('?')[0];
+  const [urlPath, query] = (req.url || '/').split('?');
+  if (req.headers.cookie && urlPath !== '/__sync') latestCookie = req.headers.cookie;
 
   if (urlPath === '/__video_overlay.js') {
     res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -168,9 +291,21 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (urlPath === '/__sync') {
-    const result = await syncStorage(req.headers.cookie);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(result));
+    const dryRun = new URLSearchParams(query).get('dry-run') === '1';
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+    if (req.method !== (dryRun ? 'GET' : 'POST')) {
+      res.writeHead(405, { ...headers, Allow: dryRun ? 'GET' : 'POST' });
+      res.end(JSON.stringify({ ok: false, msg: 'Method not allowed' }));
+      return;
+    }
+    try {
+      const result = await syncStorage(req.headers.cookie, dryRun, true);
+      res.writeHead(200, headers);
+      res.end(JSON.stringify(result));
+    } catch (err) {
+      res.writeHead(400, headers);
+      res.end(JSON.stringify({ ok: false, msg: err.message }));
+    }
     return;
   }
   if (urlPath.startsWith('/__video/')) {
