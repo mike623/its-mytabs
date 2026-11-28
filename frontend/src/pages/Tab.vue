@@ -1952,7 +1952,7 @@ $youtube-height: 200px;
 .main {
     width: 95%;
     color: #d6d6d6;
-    margin: 0 auto $toolbar-height auto;
+    margin: 0 auto calc(#{$toolbar-height} + env(safe-area-inset-bottom)) auto;
 
     &.light {
         background-color: #f1f1f1;
@@ -1977,6 +1977,7 @@ $youtube-height: 200px;
     bottom: 0;
     left: 0;
     width: 100%;
+    padding-bottom: env(safe-area-inset-bottom);
     z-index: 1000;
 
     .light & {

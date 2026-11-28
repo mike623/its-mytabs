@@ -15,6 +15,7 @@
     top: '68px',
     right: '16px',
     width: SIZES[sizeIdx] + 'px',
+    maxWidth: 'calc(100vw - 24px)',
     zIndex: '9999',
     background: '#161b22',
     color: '#e6edf3',
@@ -35,7 +36,8 @@
     gap: '4px',
     padding: '5px 6px',
     background: '#21262d',
-    cursor: 'grab'
+    cursor: 'grab',
+    touchAction: 'none'
   });
 
   const label = document.createElement('span');
@@ -97,7 +99,7 @@
   document.body.appendChild(box);
 
   let dragging = false, startX = 0, startY = 0, origRight = 16, origTop = 68;
-  bar.addEventListener('mousedown', (e) => {
+  bar.addEventListener('pointerdown', (e) => {
     if (e.target.tagName === 'BUTTON') return;
     dragging = true;
     bar.style.cursor = 'grabbing';
@@ -106,17 +108,20 @@
     const rect = box.getBoundingClientRect();
     origTop = rect.top;
     origRight = window.innerWidth - rect.right;
+    if (bar.setPointerCapture) bar.setPointerCapture(e.pointerId);
   });
-  window.addEventListener('mousemove', (e) => {
+  window.addEventListener('pointermove', (e) => {
     if (!dragging) return;
     box.style.top = Math.max(8, origTop + (e.clientY - startY)) + 'px';
     box.style.right = Math.max(8, origRight - (e.clientX - startX)) + 'px';
   });
-  window.addEventListener('mouseup', () => {
+  const endDrag = () => {
     if (!dragging) return;
     dragging = false;
     bar.style.cursor = 'grab';
-  });
+  };
+  window.addEventListener('pointerup', endDrag);
+  window.addEventListener('pointercancel', endDrag);
 
   async function refreshMap() {
     try {

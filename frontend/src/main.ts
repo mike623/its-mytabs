@@ -45,3 +45,16 @@ if (import.meta.hot) {
         }
     });
 }
+
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    const registerSW = () => {
+        navigator.serviceWorker.register("/sw.js").catch((err) => {
+            console.warn("Service worker registration failed:", err);
+        });
+    };
+    if (document.readyState === "complete") {
+        registerSW();
+    } else {
+        window.addEventListener("load", registerSW, { once: true });
+    }
+}

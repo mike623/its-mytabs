@@ -49,16 +49,65 @@ export default defineComponent({
     },
 
     computed: {
+        libraryView() {
+            const view = this.$route.query.view;
+            if (view === "all" || view === "artist" || view === "folders") return view;
+            return this.setting.groupByArtist ? "artist" : "all";
+        },
+
+        isSearching() {
+            return Boolean(this.searchQuery.trim());
+        },
+
         filteredTabList() {
-            if (!this.searchQuery.trim()) return this.tabList;
+            if (!this.isSearching) return this.tabList;
 
             const query = this.searchQuery.trim().toLowerCase();
 
             return this.tabList.filter((tab) => {
                 const title = (tab.title || "").toLowerCase();
                 const artist = (tab.artist || "").toLowerCase();
-                return title.includes(query) || artist.includes(query);
+                const folder = (tab.folderPath ?? []).join("/").toLowerCase();
+                return title.includes(query) || artist.includes(query) || folder.includes(query);
             });
+        },
+
+        activeFolder() {
+            const folder = this.$route.query.folder;
+            if (typeof folder !== "string" || !folder) return [];
+
+            const segments = folder.split("/");
+            const exists = this.tabList.some((tab) => {
+                const path = tab.folderPath ?? [];
+                return segments.every((segment, i) => path[i] === segment);
+            });
+            return exists ? segments : [];
+        },
+
+        folderContents() {
+            const folders = new Set();
+            const tabs = [];
+            const depth = this.activeFolder.length;
+
+            for (const tab of this.tabList) {
+                const path = tab.folderPath ?? [];
+                if (!this.activeFolder.every((segment, i) => path[i] === segment)) continue;
+
+                if (path.length === depth) {
+                    tabs.push(tab);
+                } else {
+                    folders.add(path[depth]);
+                }
+            }
+
+            return {
+                folders: [...folders].sort((a, b) => a.localeCompare(b)),
+                tabs: tabs.sort((a, b) => (a.title ?? "").localeCompare(b.title ?? "")),
+            };
+        },
+
+        visibleTabs() {
+            return this.libraryView === "folders" && !this.isSearching ? this.folderContents.tabs : this.filteredTabList;
         },
 
         favoritedTabs() {
@@ -105,6 +154,18 @@ export default defineComponent({
     },
 
     methods: {
+        setLibraryView(view) {
+            if (view === this.libraryView) return;
+            return this.$router.push({ query: { ...this.$route.query, view, folder: undefined } });
+        },
+
+        async openFolder(folder) {
+            await this.$router.push({
+                query: { ...this.$route.query, view: "folders", folder: folder.join("/") || undefined },
+            });
+            this.$refs.folderNavigation?.focus();
+        },
+
         handleFavToggled() {
             // Force re-render by creating a new array reference
             this.tabList = [...this.tabList];
@@ -156,7 +217,7 @@ export default defineComponent({
                             type="text"
                             class="form-control search-input"
                             v-model="searchQuery"
-                            placeholder="Search by title or artist..."
+                            placeholder="Search title, artist, or folder"
                             ref="searchInput"
                             aria-label="Search tabs"
                         />
@@ -173,14 +234,64 @@ export default defineComponent({
                     </div>
                 </div>
 
-                <div class="mb-2 ms-3">
-                    Total Tabs: {{ tabList.length }}
-                    <span v-if="searchQuery" class="text-muted">
-                        ({{ filteredTabList.length }} shown)
-                    </span>
+                <div class="mx-3 mb-2">
+                    <div class="btn-group btn-group-sm mb-2" role="group" aria-label="Library view">
+                        <button
+                            v-for="[view, label] in [['all', 'All'], ['artist', 'Artist'], ['folders', 'Folders']]"
+                            :key="view"
+                            type="button"
+                            class="btn btn-outline-secondary"
+                            :class="{ active: libraryView === view }"
+                            :aria-pressed="libraryView === view"
+                            @click="setLibraryView(view)"
+                        >
+                            {{ label }}
+                        </button>
+                    </div>
+                    <div>
+                        Total Tabs: {{ tabList.length }}
+                        <span v-if="isSearching" class="text-muted">
+                            ({{ filteredTabList.length }} shown)
+                        </span>
+                    </div>
                 </div>
 
-                <template v-if="this.setting.groupByArtist && groupedTabs">
+                <template v-if="libraryView === 'folders' && !isSearching">
+                    <nav ref="folderNavigation" class="mx-3 mb-2" aria-label="Library folder" tabindex="-1">
+                        <ol class="breadcrumb mb-0">
+                            <li class="breadcrumb-item">
+                                <span v-if="activeFolder.length === 0" aria-current="location">Library</span>
+                                <button v-else type="button" class="btn btn-link p-0 text-start" @click="openFolder([])">
+                                    Library
+                                </button>
+                            </li>
+                            <li v-for="(segment, i) in activeFolder" :key="i" class="breadcrumb-item">
+                                <span v-if="i === activeFolder.length - 1" aria-current="location">{{ segment }}</span>
+                                <button
+                                    v-else
+                                    type="button"
+                                    class="btn btn-link p-0 text-start"
+                                    @click="openFolder(activeFolder.slice(0, i + 1))"
+                                >
+                                    {{ segment }}
+                                </button>
+                            </li>
+                        </ol>
+                    </nav>
+                    <ul v-if="folderContents.folders.length" class="list-group mx-3 mb-2">
+                        <li v-for="folder in folderContents.folders" :key="folder" class="list-group-item p-0">
+                            <button
+                                type="button"
+                                class="btn w-100 text-start text-break"
+                                @click="openFolder([...activeFolder, folder])"
+                            >
+                                <font-awesome-icon icon="folder" aria-hidden="true" class="me-2" />{{ folder }}
+                            </button>
+                        </li>
+                    </ul>
+                </template>
+
+                <template v-if="libraryView === 'artist'">
                     <div v-for="group in groupedTabs" :key="group.displayName" class="mb-4 ms-3">
                         <h4>{{ group.displayName }}</h4>
 
@@ -189,6 +300,7 @@ export default defineComponent({
                             :key="tab.id"
                             :tab="tab"
                             :show-artist="false"
+                            :show-folder="isSearching"
                             @delete="deleteTab"
                             @favToggled="handleFavToggled"
                         />
@@ -197,17 +309,18 @@ export default defineComponent({
 
                 <template v-else>
                     <TabItem
-                        v-for="tab in filteredTabList"
+                        v-for="tab in visibleTabs"
                         :key="tab.id"
                         :tab="tab"
                         :show-artist="true"
+                        :show-folder="isSearching"
                         @delete="deleteTab"
                         @favToggled="handleFavToggled"
                     />
                 </template>
 
                 <div
-                    v-if="filteredTabList.length === 0 && searchQuery"
+                    v-if="filteredTabList.length === 0 && isSearching"
                     class="empty-state text-center py-5 mb-4 fs-5"
                 >
                     <p class="text-muted">No tabs found for "{{ searchQuery }}"</p>
@@ -263,6 +376,10 @@ export default defineComponent({
 
 <style scoped lang="scss">
 @import "../styles/vars.scss";
+
+.breadcrumb-item {
+    overflow-wrap: anywhere;
+}
 
 .artist-group {
     h3 {

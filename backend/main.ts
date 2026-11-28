@@ -2,7 +2,7 @@ import { serve, ServerType } from "@hono/node-server";
 import { Context, Hono } from "@hono/hono";
 import * as fs from "@std/fs";
 import { auth, checkLogin, getCurrentSession, isFinishSetup, isLoggedIn } from "./auth.ts";
-import { SignUpSchema, SyncRequestSchema, UpdateTabFavSchema, UpdateTabInfoSchema, YoutubeAddDataSchema } from "./zod.ts";
+import { FolderPathSchema, SignUpSchema, SyncRequestSchema, UpdateTabFavSchema, UpdateTabFolderSchema, UpdateTabInfoSchema, YoutubeAddDataSchema } from "./zod.ts";
 import { db, hasUser, isInitDB, kv, migrate } from "./db.ts";
 import { cors } from "@hono/hono/cors";
 import { serveStatic } from "@hono/hono/deno";
@@ -187,8 +187,13 @@ export async function main() {
             title = title.trim();
             artist = artist.trim();
 
+            const rawFolderPath = form.get("folderPath");
+            if (rawFolderPath !== null && typeof rawFolderPath !== "string") {
+                throw new Error("Invalid folder path");
+            }
+            const folderPath = rawFolderPath === null ? undefined : FolderPathSchema.parse(JSON.parse(rawFolderPath));
             const arrayBuffer = await file.arrayBuffer();
-            let id = await createTab(new Uint8Array(arrayBuffer), ext, title, artist, fileName);
+            const id = await createTab(new Uint8Array(arrayBuffer), ext, title, artist, fileName, folderPath);
 
             return c.json({
                 ok: true,
@@ -273,7 +278,12 @@ export async function main() {
 
             config = await fixMissingTab(config);
 
-            const filePath = (await isLoggedIn(c)) ? getTabFullFilePath(config.tab) : "";
+            const loggedIn = await isLoggedIn(c);
+            const filePath = loggedIn ? getTabFullFilePath(config.tab) : "";
+            const tab = { ...config.tab };
+            if (!loggedIn) {
+                delete tab.folderPath;
+            }
 
             // Record the last time this tab was opened so the home page can show
             // a "recent tabs" list.
@@ -282,11 +292,24 @@ export async function main() {
             return c.json({
                 ok: true,
                 showOpenButtons: Deno.build.standalone && Deno.build.os === "windows",
-                tab: config.tab,
+                tab,
                 youtubeList: config.youtube,
                 audioList: config.audio,
                 filePath,
             });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    app.patch("/api/tab/:id/folder", async (c) => {
+        try {
+            await checkLogin(c);
+            const { folderPath } = UpdateTabFolderSchema.parse(await c.req.json());
+            await updateConfigJSON(c.req.param("id"), async (config) => {
+                config.tab.folderPath = folderPath;
+            });
+            return c.json({ ok: true });
         } catch (e) {
             return generalError(c, e);
         }
