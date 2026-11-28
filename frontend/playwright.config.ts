@@ -15,6 +15,7 @@ export default defineConfig({
     use: {
         baseURL: `http://127.0.0.1:${e2ePort}`,
         viewport: { width: 1280, height: 720 },
+        serviceWorkers: "block",
         trace: "on-first-retry",
         video: "retain-on-failure",
     },
